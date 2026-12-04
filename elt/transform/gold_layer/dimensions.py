@@ -12,8 +12,11 @@ def reorder_columns(df,sk):
 def add_dummy_row(df):
     num_not_sk = len(df.columns) - 1
     schema = df.schema
+    nullable_schema = StructType([
+        StructField(f.name, f.dataType, True, f.metadata) for f in df.schema.fields
+    ])
     dummy_row = [('-1', *[None] * num_not_sk)]
-    dummy_df = spark.createDataFrame(dummy_row, schema=schema)
+    dummy_df = spark.createDataFrame(dummy_row, schema=nullable_schema)
     return df.union(dummy_df)
 
 
@@ -60,13 +63,14 @@ def dimension_vehicle():
 def dimension_riders_cdc():
     dim_riders = spark.read.parquet(f"s3a://{bucket}/silver/riders_cdc/")
     changing_attributes = ["country","marketing_consent","plan_id","operator_id","home_city_id"]
-    w = Window.partitionBy("rider_id").orderBy("op_ts")
+    w = Window.partitionBy("rider_id").orderBy(col("op_ts").desc())
     dim_riders = dim_riders.withColumn("change_hash", sha2(concat_ws("|",*[col(c).cast(StringType()) for c in changing_attributes]),256))
     dim_riders = dim_riders.withColumn("last_hash", lag(col("change_hash")).over(w))
-    dim_riders = dim_riders.filter(col("last_hash").isNotNull() | (col("change_hash")!= col("last_hash")) | (col("op") == lit("D")))
+    dim_riders = dim_riders.filter(col("last_hash").isNull() | (col("change_hash")!= col("last_hash")) | (col("op") == lit("D")))
     dim_riders = dim_riders.withColumn("valid_from_ts", col("op_ts"))
     dim_riders = dim_riders.withColumn("valid_to_ts", coalesce((lead(col("valid_from_ts"))).over(w),last_ts))
-    dim_riders = dim_riders.filter(col("op") != "D").withColumn("is_current",(col("valid_to_ts")==last_ts).cast(BooleanType()))
+    dim_riders = dim_riders.withColumn("is_current",(col("valid_to_ts")==last_ts).cast(BooleanType()))
+    dim_riders = dim_riders.withColumns({c:when(col("op")==lit("D"),lit(None)) for c in list(set(dim_riders.columns) - set(["rider_id"]))})
     dim_riders = dim_riders.drop("last_hash","change_hash")
     dim_riders = dim_riders.withColumn("riders_sk", sha2(concat_ws("|",col("rider_id"),col("valid_from_ts").cast(StringType())),256))
     dim_riders = reorder_columns(dim_riders,["riders_sk"])
@@ -100,7 +104,7 @@ def dim_time_of_day():
 
 def dimension_payment_method():
     dim_payment_method = spark.read.parquet(f"s3a://{bucket}/silver/payments/").select("method").distinct()
-    dim_payment_method = dim_payment_method.withColumn("payment_method_sk", hash(col("method")))
+    dim_payment_method = dim_payment_method.withColumn("payment_method_sk", sha2(col("method"),256))
     dim_payment_method = reorder_columns(dim_payment_method, ["payment_method_sk"])
     dim_payment_method = add_dummy_row(dim_payment_method)
     dim_payment_method.write.parquet(f"s3a://{bucket}/gold/dim_payment_method/", mode="overwrite")

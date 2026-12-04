@@ -100,5 +100,6 @@ dim_date()
 dim_time_of_day()
 dimension_payment_method()
 dim_weather()
+dimension_ride_context()
 
 
